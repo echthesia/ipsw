@@ -560,16 +560,22 @@ func (f *File) OpenOrCreateA2SCache(cacheFile string) error {
 			log.Info("parsing public symbols...")
 			for _, image := range f.Images {
 				err := image.ParsePublicSymbols(false)
-				release(image)
+				// Keep PublicSymbols until the pass is over: later images resolve
+				// re-exports through them, and a Freed image would be re-parsed and
+				// re-Set, clobbering entries that images parsed since then wrote.
+				release.macho(image)
 				if err != nil {
 					utils.Indent(log.Warn, 2)(fmt.Sprintf("failed to parse all exported symbols: %v", err))
 					break
 				}
 			}
+			for _, image := range f.Images {
+				release.all(image)
+			}
 			log.Info("parsing private symbols...")
 			for _, image := range f.Images {
 				err := image.ParseLocalSymbols(false)
-				release(image)
+				release.all(image)
 				if err != nil {
 					if errors.Is(err, ErrNoLocals) {
 						utils.Indent(log.Warn, 2)("cache does NOT contain local symbols")
@@ -590,7 +596,7 @@ func (f *File) OpenOrCreateA2SCache(cacheFile string) error {
 				}
 			}
 			log.Info("parsing objc info...")
-			if err := f.parseAllObjc(release); err != nil {
+			if err := f.parseAllObjc(release.all); err != nil {
 				utils.Indent(log.Error, 2)(fmt.Sprintf("failed to parse objc info: %v: Continuing on without it...", err))
 			}
 			return f.SaveAddrToSymMap(cacheFile)
@@ -621,21 +627,36 @@ func (f *File) OpenOrCreateA2SCache(cacheFile string) error {
 	return nil
 }
 
-// releaseAfterBuild returns a func that Frees an image once an a2s build pass
-// is done with it, so the build's peak memory is one image's parsed state
-// rather than the whole cache's; the a2s table keeps what the build needs.
-// Images something had already parsed before the build are left alone.
-func (f *File) releaseAfterBuild() func(*CacheImage) {
-	parsed := make(map[*CacheImage]bool)
+// buildRelease frees per-image parse state during an a2s build, so the
+// build's peak memory is roughly the a2s table rather than every image's
+// parsed state; the table keeps what the build needs. Images something had
+// already parsed before the build are left alone.
+type buildRelease struct {
+	keep map[*CacheImage]bool
+}
+
+func (f *File) releaseAfterBuild() buildRelease {
+	r := buildRelease{keep: make(map[*CacheImage]bool)}
 	for _, image := range f.Images {
 		if image.m != nil || image.pm != nil || image.Analysis.State.IsExportsDone() || image.Analysis.State.IsPrivatesDone() {
-			parsed[image] = true
+			r.keep[image] = true
 		}
 	}
-	return func(image *CacheImage) {
-		if !parsed[image] {
-			image.Free()
-		}
+	return r
+}
+
+// macho drops only the image's parsed MachO, keeping its symbols and state.
+func (r buildRelease) macho(image *CacheImage) {
+	if !r.keep[image] {
+		image.m = nil
+		image.pm = nil
+	}
+}
+
+// all Frees the image.
+func (r buildRelease) all(image *CacheImage) {
+	if !r.keep[image] {
+		image.Free()
 	}
 }
 
