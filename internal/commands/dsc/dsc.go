@@ -674,26 +674,36 @@ func GetSymbols(f *dyld.File, lookups []Symbol) ([]Symbol, error) {
 
 	for imageName, lookups := range sym2imgs {
 		if imageName == "unknown" {
-			for _, lookup := range lookups {
+			// Walk the images once for all lookups, freeing each as we go, but
+			// keep the results grouped by lookup as before.
+			res := make([]*regexp.Regexp, len(lookups))
+			for idx, lookup := range lookups {
 				re, err := regexp.Compile(lookup.Pattern)
 				if err != nil {
 					return nil, fmt.Errorf("invalid regex for %v: %w", lookup, err)
 				}
-				for _, image := range f.Images {
-					m, err := image.GetPartialMacho()
-					if err != nil {
-						return nil, err
-					}
-					if err := image.ParseLocalSymbols(false); err != nil {
-						return nil, err
-					}
+				res[idx] = re
+			}
+			found := make([][]Symbol, len(lookups))
+			for _, image := range f.Images {
+				m, err := image.GetPartialMacho()
+				if err != nil {
+					return nil, err
+				}
+				if err := image.ParseLocalSymbols(false); err != nil {
+					return nil, err
+				}
+				if err := image.ParsePublicSymbols(false); err != nil {
+					return nil, err
+				}
+				for idx, re := range res {
 					for _, lsym := range image.LocalSymbols {
 						if re.MatchString(lsym.Name) {
 							var sec string
 							if lsym.Sect > 0 && int(lsym.Sect) <= len(m.Sections) {
 								sec = fmt.Sprintf("%s.%s", m.Sections[lsym.Sect-1].Seg, m.Sections[lsym.Sect-1].Name)
 							}
-							syms = append(syms, Symbol{
+							found[idx] = append(found[idx], Symbol{
 								Name:    lsym.Name,
 								Address: lsym.Value,
 								Type:    lsym.Type.String(sec),
@@ -701,12 +711,9 @@ func GetSymbols(f *dyld.File, lookups []Symbol) ([]Symbol, error) {
 							})
 						}
 					}
-					if err := image.ParsePublicSymbols(false); err != nil {
-						return nil, err
-					}
 					for _, sym := range image.PublicSymbols {
 						if re.MatchString(sym.Name) {
-							syms = append(syms, Symbol{
+							found[idx] = append(found[idx], Symbol{
 								Name:    sym.Name,
 								Address: sym.Address,
 								Type:    sym.Type,
@@ -715,6 +722,10 @@ func GetSymbols(f *dyld.File, lookups []Symbol) ([]Symbol, error) {
 						}
 					}
 				}
+				image.Free() // free up memory
+			}
+			for _, fs := range found {
+				syms = append(syms, fs...)
 			}
 		} else { // image is known
 			image, err := f.Image(imageName)
@@ -823,7 +834,7 @@ func GetStringsRegex(f *dyld.File, pattern string) ([]String, error) {
 	}
 
 	for _, i := range f.Images {
-		m, err := i.GetMacho()
+		m, err := i.GetPartialMacho()
 		if err != nil {
 			return nil, fmt.Errorf("failed to create MachO for image %s: %v", i.Name, err)
 		}
@@ -904,6 +915,8 @@ func GetStringsRegex(f *dyld.File, pattern string) ([]String, error) {
 				}
 			}
 		}
+
+		i.Free() // free up memory
 	}
 
 	return strs, nil

@@ -556,15 +556,25 @@ func (f *File) OpenOrCreateA2SCache(cacheFile string) error {
 		tempa2sfile := filepath.Join(os.TempDir(), f.UUID.String()+".a2s")
 		if _, err := os.Stat(tempa2sfile); os.IsNotExist(err) {
 			// neither cache file exists, so create a new one
+			release := f.releaseAfterBuild()
 			log.Info("parsing public symbols...")
-			if err := f.ParsePublicSymbols(false); err != nil {
-				utils.Indent(log.Warn, 2)(fmt.Sprintf("failed to parse all exported symbols: %v", err))
+			for _, image := range f.Images {
+				err := image.ParsePublicSymbols(false)
+				release(image)
+				if err != nil {
+					utils.Indent(log.Warn, 2)(fmt.Sprintf("failed to parse all exported symbols: %v", err))
+					break
+				}
 			}
 			log.Info("parsing private symbols...")
-			if err = f.ParseLocalSyms(false); err != nil {
-				if errors.Is(err, ErrNoLocals) {
-					utils.Indent(log.Warn, 2)("cache does NOT contain local symbols")
-				} else {
+			for _, image := range f.Images {
+				err := image.ParseLocalSymbols(false)
+				release(image)
+				if err != nil {
+					if errors.Is(err, ErrNoLocals) {
+						utils.Indent(log.Warn, 2)("cache does NOT contain local symbols")
+						break
+					}
 					return err
 				}
 			}
@@ -580,7 +590,7 @@ func (f *File) OpenOrCreateA2SCache(cacheFile string) error {
 				}
 			}
 			log.Info("parsing objc info...")
-			if err := f.ParseAllObjc(); err != nil {
+			if err := f.parseAllObjc(release); err != nil {
 				utils.Indent(log.Error, 2)(fmt.Sprintf("failed to parse objc info: %v: Continuing on without it...", err))
 			}
 			return f.SaveAddrToSymMap(cacheFile)
@@ -609,6 +619,24 @@ func (f *File) OpenOrCreateA2SCache(cacheFile string) error {
 	f.SymCacheLoaded = true
 
 	return nil
+}
+
+// releaseAfterBuild returns a func that Frees an image once an a2s build pass
+// is done with it, so the build's peak memory is one image's parsed state
+// rather than the whole cache's; the a2s table keeps what the build needs.
+// Images something had already parsed before the build are left alone.
+func (f *File) releaseAfterBuild() func(*CacheImage) {
+	parsed := make(map[*CacheImage]bool)
+	for _, image := range f.Images {
+		if image.m != nil || image.pm != nil || image.Analysis.State.IsExportsDone() || image.Analysis.State.IsPrivatesDone() {
+			parsed[image] = true
+		}
+	}
+	return func(image *CacheImage) {
+		if !parsed[image] {
+			image.Free()
+		}
+	}
 }
 
 // SaveAddrToSymMap saves the dyld address-to-symbol map to disk

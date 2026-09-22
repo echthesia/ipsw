@@ -1114,28 +1114,36 @@ func (f *File) MethodsForImage(imageNames ...string) error {
 	}
 
 	for _, image := range images {
-		m, err := image.GetMacho()
-		if err != nil {
-			return fmt.Errorf("failed get image %s as MachO: %v", image.Name, err)
+		if err := f.methodsForImage(image); err != nil {
+			return err
 		}
+	}
 
-		image.ObjC.Methods, err = m.GetObjCMethodLists()
-		if err != nil {
-			if errors.Is(err, macho.ErrObjcSectionNotFound) {
-				continue
-			}
-			return fmt.Errorf("failed to get objc methods for %s: %v", image.Name, err)
+	return nil
+}
+
+func (f *File) methodsForImage(image *CacheImage) error {
+	m, err := image.GetMacho()
+	if err != nil {
+		return fmt.Errorf("failed get image %s as MachO: %v", image.Name, err)
+	}
+
+	image.ObjC.Methods, err = m.GetObjCMethodLists()
+	if err != nil {
+		if errors.Is(err, macho.ErrObjcSectionNotFound) {
+			return nil
 		}
+		return fmt.Errorf("failed to get objc methods for %s: %v", image.Name, err)
+	}
 
-		for _, meth := range image.ObjC.Methods {
-			if len(meth.Name) > 0 {
-				if sym, ok := f.AddressToSymbol.Get(meth.ImpVMAddr); ok {
-					if len(sym) < len(meth.Name) {
-						f.AddressToSymbol.Set(meth.ImpVMAddr, meth.Name)
-					}
-				} else {
+	for _, meth := range image.ObjC.Methods {
+		if len(meth.Name) > 0 {
+			if sym, ok := f.AddressToSymbol.Get(meth.ImpVMAddr); ok {
+				if len(sym) < len(meth.Name) {
 					f.AddressToSymbol.Set(meth.ImpVMAddr, meth.Name)
 				}
+			} else {
+				f.AddressToSymbol.Set(meth.ImpVMAddr, meth.Name)
 			}
 		}
 	}
@@ -1541,44 +1549,52 @@ func (f *File) GetObjCStubsForImage(imageNames ...string) error {
 	}
 
 	for _, image := range images {
-		m, err := image.GetMacho()
-		if err != nil {
-			return fmt.Errorf("failed get image %s as MachO: %v", image.Name, err)
+		if err := f.objcStubsForImage(image); err != nil {
+			return err
 		}
+	}
 
-		image.ObjC.Stubs, err = m.GetObjCStubs(func(addr uint64, data []byte) (map[uint64]*objc.Stub, error) {
-			stubs := make(map[uint64]*objc.Stub)
-			addr2sel, err := disass.ParseStubsASM(data, addr, func(u uint64) (uint64, error) {
-				ptr, err := f.ReadPointerAtAddress(u)
-				if err != nil {
-					return 0, err
-				}
-				return f.SlideInfo.SlidePointer(ptr), nil
-			})
+	return nil
+}
+
+func (f *File) objcStubsForImage(image *CacheImage) error {
+	m, err := image.GetMacho()
+	if err != nil {
+		return fmt.Errorf("failed get image %s as MachO: %v", image.Name, err)
+	}
+
+	image.ObjC.Stubs, err = m.GetObjCStubs(func(addr uint64, data []byte) (map[uint64]*objc.Stub, error) {
+		stubs := make(map[uint64]*objc.Stub)
+		addr2sel, err := disass.ParseStubsASM(data, addr, func(u uint64) (uint64, error) {
+			ptr, err := f.ReadPointerAtAddress(u)
 			if err != nil {
-				return nil, err
+				return 0, err
 			}
-			for addr, sel := range addr2sel {
-				if f.AddressToSymbol.GetValue(sel) != "_objc_msgSend" {
-					stubs[addr] = &objc.Stub{
-						Name:        f.AddressToSymbol.GetValue(sel),
-						SelectorRef: sel,
-					}
-				}
-			}
-			return stubs, nil
+			return f.SlideInfo.SlidePointer(ptr), nil
 		})
 		if err != nil {
-			if errors.Is(err, macho.ErrObjcSectionNotFound) {
-				continue
-			}
-			return fmt.Errorf("failed to get objc stubs for %s: %w", image.Name, err)
+			return nil, err
 		}
-
-		for addr, stub := range image.ObjC.Stubs {
-			if len(stub.Name) > 0 {
-				f.AddressToSymbol.Set(addr, fmt.Sprintf("j__objc_msgSend(x0, \"%s\")", stub.Name))
+		for addr, sel := range addr2sel {
+			if f.AddressToSymbol.GetValue(sel) != "_objc_msgSend" {
+				stubs[addr] = &objc.Stub{
+					Name:        f.AddressToSymbol.GetValue(sel),
+					SelectorRef: sel,
+				}
 			}
+		}
+		return stubs, nil
+	})
+	if err != nil {
+		if errors.Is(err, macho.ErrObjcSectionNotFound) {
+			return nil
+		}
+		return fmt.Errorf("failed to get objc stubs for %s: %w", image.Name, err)
+	}
+
+	for addr, stub := range image.ObjC.Stubs {
+		if len(stub.Name) > 0 {
+			f.AddressToSymbol.Set(addr, fmt.Sprintf("j__objc_msgSend(x0, \"%s\")", stub.Name))
 		}
 	}
 
@@ -1587,11 +1603,21 @@ func (f *File) GetObjCStubsForImage(imageNames ...string) error {
 
 // ParseAllObjc parses all the ObjC data in the cache and loads it into the symbol table
 func (f *File) ParseAllObjc() error {
+	return f.parseAllObjc(func(*CacheImage) {})
+}
+
+// parseAllObjc is ParseAllObjc, calling release on each image once its
+// per-image passes are done with it.
+func (f *File) parseAllObjc(release func(*CacheImage)) error {
 	if _, err := f.GetAllObjCClasses(false); err != nil {
 		return fmt.Errorf("failed to parse objc classes: %v", err)
 	}
-	if err := f.GetAllObjcMethods(); err != nil { // TODO: should I put this back in? The same info is in the symbols
-		return fmt.Errorf("failed to parse objc methods: %v", err)
+	for _, image := range f.Images { // TODO: should I put this back in? The same info is in the symbols
+		err := f.methodsForImage(image)
+		release(image)
+		if err != nil {
+			return fmt.Errorf("failed to parse objc methods: %v", err)
+		}
 	}
 	if _, err := f.GetAllObjCSelectors(false); err != nil {
 		return fmt.Errorf("failed to parse objc selectors: %v", err)
@@ -1599,8 +1625,12 @@ func (f *File) ParseAllObjc() error {
 	if _, err := f.GetAllObjCProtocols(false); err != nil {
 		return fmt.Errorf("failed to parse objc protocols: %v", err)
 	}
-	if err := f.GetAllObjCStubs(); err != nil {
-		return fmt.Errorf("failed to parse objc stubs: %v", err)
+	for _, image := range f.Images {
+		err := f.objcStubsForImage(image)
+		release(image)
+		if err != nil {
+			return fmt.Errorf("failed to parse objc stubs: %v", err)
+		}
 	}
 	return nil
 }

@@ -192,6 +192,7 @@ var SymAddrCmd = &cobra.Command{
 						}
 					}
 				}
+				image.Free() // free up memory
 			}
 			return nil
 		} else if len(imageName) > 0 {
@@ -223,13 +224,23 @@ var SymAddrCmd = &cobra.Command{
 		* Dump ALL symbols*
 		*******************/
 		log.Warn("parsing public symbols...")
-		if err = f.ParsePublicSymbols(true); err != nil {
-			log.Errorf("failed to get all public symbols: %v", err)
+		for _, image := range f.Images {
+			err := image.ParsePublicSymbols(true)
+			image.Free() // free up memory
+			if err != nil {
+				log.Errorf("failed to get all public symbols: %v", err)
+				break
+			}
 		}
 
 		log.Warn("parsing private symbols...")
-		if err = f.ParseLocalSyms(true); err != nil {
-			log.Errorf("failed to parse private symbols: %v", err)
+		for _, image := range f.Images {
+			err := image.ParseLocalSymbols(true)
+			image.Free() // free up memory
+			if err != nil {
+				log.Errorf("failed to parse private symbols: %v", err)
+				break
+			}
 		}
 
 		return nil
