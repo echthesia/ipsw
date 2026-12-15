@@ -1253,7 +1253,9 @@ func (i *CacheImage) ParseLocalSymbols(dump bool) error {
 				continue
 			}
 
-			i.cache.AddressToSymbol.Set(nlist.Value, s)
+			if !i.cache.SkipLocalSymbolIndex {
+				i.cache.AddressToSymbol.Set(nlist.Value, s)
+			}
 			i.cache.Images[i.Index].LocalSymbols = append(i.cache.Images[i.Index].LocalSymbols, &CacheLocalSymbol64{
 				Name:         s,
 				Nlist64:      nlist,

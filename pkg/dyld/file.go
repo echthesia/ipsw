@@ -100,6 +100,12 @@ type File struct {
 
 	AddressToSymbol *A2STable
 
+	// SkipLocalSymbolIndex stops ParseLocalSymbols from adding each local
+	// symbol to AddressToSymbol. Callers that only need an image's own
+	// LocalSymbols (and Free the image afterwards) set it so a whole-cache walk
+	// does not retain every local symbol name until the File is closed.
+	SkipLocalSymbolIndex bool
+
 	IsDyld4         bool
 	SymCacheLoaded  bool
 	SubCacheInfo    []SubcacheEntry

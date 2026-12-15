@@ -16,6 +16,15 @@ func Diff(f1 *dyld.File, f2 *dyld.File, conf *mcmd.DiffConfig) (*mcmd.MachoDiff,
 		Updated: make(map[string]string),
 	}
 
+	// The diff reads each image's LocalSymbols directly and frees the pair
+	// after use; indexing every local symbol in the cache-wide AddressToSymbol
+	// table would retain all of their names for the whole walk (GBs on iOS).
+	for _, f := range []*dyld.File{f1, f2} {
+		prev := f.SkipLocalSymbolIndex
+		f.SkipLocalSymbolIndex = true
+		defer func() { f.SkipLocalSymbolIndex = prev }()
+	}
+
 	// Build name->image lookup tables (cheap) so we can diff without
 	// materializing DiffInfo for every image at once.
 	prev := make(map[string]*dyld.CacheImage, len(f1.Images))
